@@ -2,6 +2,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
 from pydantic import BaseModel
+from datetime import datetime, timedelta
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
 
 app = FastAPI(title="Factory Inventory Management System")
@@ -119,6 +120,36 @@ class CreatePurchaseOrderRequest(BaseModel):
     unit_cost: float
     expected_delivery_date: str
     notes: Optional[str] = None
+
+class RestockingRecommendation(BaseModel):
+    item_sku: str
+    item_name: str
+    current_demand: int
+    forecasted_demand: int
+    demand_gap: int
+    unit_cost: float
+    restock_cost: float
+    trend: str
+    period: str
+
+class RestockingOrderRequest(BaseModel):
+    items: List[dict]
+    total_cost: float
+    budget: float
+
+class RestockingOrder(BaseModel):
+    id: str
+    order_number: str
+    items: List[dict]
+    total_cost: float
+    budget: float
+    status: str
+    order_date: str
+    expected_delivery: str
+    lead_time_days: int
+
+# In-memory storage for submitted restocking orders
+restocking_orders = []
 
 # API endpoints
 @app.get("/")
@@ -303,6 +334,87 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+@app.get("/api/restocking/recommendations")
+def get_restocking_recommendations(budget: float = 10000):
+    """Get restocking recommendations based on demand gap, prioritized by highest gap, within budget"""
+    # Build inventory lookup by SKU for unit_cost
+    inventory_by_sku = {item["sku"]: item for item in inventory_items}
+
+    candidates = []
+    for forecast in demand_forecasts:
+        demand_gap = forecast["forecasted_demand"] - forecast["current_demand"]
+        if demand_gap <= 0:
+            continue
+
+        inv_item = inventory_by_sku.get(forecast["item_sku"])
+        if not inv_item:
+            continue
+
+        unit_cost = inv_item["unit_cost"]
+        restock_cost = round(demand_gap * unit_cost, 2)
+
+        candidates.append({
+            "item_sku": forecast["item_sku"],
+            "item_name": forecast["item_name"],
+            "current_demand": forecast["current_demand"],
+            "forecasted_demand": forecast["forecasted_demand"],
+            "demand_gap": demand_gap,
+            "unit_cost": unit_cost,
+            "restock_cost": restock_cost,
+            "trend": forecast["trend"],
+            "period": forecast["period"]
+        })
+
+    # Sort by demand_gap descending (highest need first)
+    candidates.sort(key=lambda x: x["demand_gap"], reverse=True)
+
+    # Greedy fill within budget
+    recommendations = []
+    total_cost = 0
+    items_excluded = 0
+
+    for item in candidates:
+        if total_cost + item["restock_cost"] <= budget:
+            recommendations.append(item)
+            total_cost += item["restock_cost"]
+        else:
+            items_excluded += 1
+
+    return {
+        "recommendations": recommendations,
+        "total_cost": round(total_cost, 2),
+        "remaining_budget": round(budget - total_cost, 2),
+        "items_excluded": items_excluded
+    }
+
+@app.post("/api/restocking/orders", response_model=RestockingOrder)
+def submit_restocking_order(request: RestockingOrderRequest):
+    """Submit a restocking order from recommendations"""
+    lead_time_days = 7
+    now = datetime.now()
+    expected_delivery = now + timedelta(days=lead_time_days)
+
+    order_num = len(restocking_orders) + 1
+    new_order = {
+        "id": str(order_num),
+        "order_number": f"RST-{now.year}-{order_num:04d}",
+        "items": request.items,
+        "total_cost": request.total_cost,
+        "budget": request.budget,
+        "status": "Submitted",
+        "order_date": now.strftime("%Y-%m-%dT%H:%M:%S"),
+        "expected_delivery": expected_delivery.strftime("%Y-%m-%dT%H:%M:%S"),
+        "lead_time_days": lead_time_days
+    }
+
+    restocking_orders.append(new_order)
+    return new_order
+
+@app.get("/api/restocking/orders", response_model=List[RestockingOrder])
+def get_restocking_orders():
+    """Get all submitted restocking orders"""
+    return restocking_orders
 
 if __name__ == "__main__":
     import uvicorn
